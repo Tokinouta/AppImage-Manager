@@ -73,6 +73,13 @@ pub enum Error {
     #[error("download failed: {url} ({message})")]
     #[diagnostic(code(aim::error::download))]
     Download { url: String, message: String },
+
+    #[error("{count} upgrade(s) failed: {keys}")]
+    #[diagnostic(
+        code(aim::error::upgrade_batch),
+        help("run `aim upgrade <id>` on a failed app to see its full error")
+    )]
+    UpgradeBatch { count: usize, keys: String },
 }
 
 impl Error {
@@ -93,6 +100,7 @@ impl Error {
             Self::AlreadyInstalled { .. } => "aim::error::already_installed",
             Self::NotInstalled { .. } => "aim::error::not_installed",
             Self::Download { .. } => "aim::error::download",
+            Self::UpgradeBatch { .. } => "aim::error::upgrade_batch",
         }
     }
 }

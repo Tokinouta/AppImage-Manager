@@ -4,6 +4,30 @@ All notable changes to `aim` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] — 2026-11-25
+
+### Added
+
+- **`aim upgrade --all`.** Upgrades every `gh:` install that has a
+  newer upstream release, in one run. Per-app outcomes are printed
+  (`upgraded`, `already up-to-date`, `ahead`), local and
+  unknown-source installs are skipped with a count, and a failing
+  app is reported but doesn't abort the batch — the run ends with
+  a summary line and exit 1 (`aim::error::upgrade_batch`) only
+  when something failed. One failure's full error is one
+  `aim upgrade <id>` away. Per-app overrides (`env`,
+  `extra_exec_args`, …) and the integration flag are carried over
+  by the existing single-upgrade pipeline.
+- CLI: `aim upgrade` now takes `<target>` **or** `--all` (mutually
+  exclusive; plain `aim upgrade` is a usage error).
+
+### Changed
+
+- Internal: `src/upgrade.rs` split into `run` (single-target UX) /
+  `run_all` (batch) / `upgrade_one` (decide: resolve + compare) /
+  `install_new_release` (perform: download + atomic swap), with an
+  `Outcome` enum shared by both paths.
+
 ## [0.2.0] — 2026-10-26
 
 ### Fixed

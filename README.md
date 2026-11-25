@@ -61,6 +61,7 @@ aim run marktext
 # Upgrade (gh: sources only)
 aim check               # see what's outdated
 aim upgrade marktext
+aim upgrade --all       # upgrade every outdated gh: install
 
 # Verify the cache hasn't bit-rotted
 aim verify marktext
@@ -91,6 +92,7 @@ aim gc --yes
 | `aim check [--outdated-only] [--json]` | Compares each record's version against the upstream release (gh: sources only). |
 | `aim verify <id> [--json]` | Re-hashes the cache against the recorded SHA-256. Exit 1 on mismatch. |
 | `aim upgrade <id>` | gh: sources only. Fetches the latest release and atomically replaces the cache. |
+| `aim upgrade --all` | Same, for every `gh:` install at once. Local/unknown-source installs are skipped with a count; one failure doesn't stop the rest (exit 1 with a summary if any failed). |
 
 ## On-disk layout
 

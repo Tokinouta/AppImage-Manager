@@ -195,9 +195,14 @@ pub struct VerifyArgs {
 
 #[derive(Debug, Args)]
 pub struct UpgradeArgs {
-    /// The `id@version` to upgrade.
-    #[arg(required = true)]
-    pub target: String,
+    /// The `id` (or `id@version`) to upgrade.
+    #[arg(required_unless_present = "all")]
+    pub target: Option<String>,
+
+    /// Check every `gh:` install and upgrade the ones with a newer
+    /// upstream release.
+    #[arg(long, conflicts_with = "target")]
+    pub all: bool,
 }
 
 #[derive(Debug, Args)]
@@ -303,7 +308,17 @@ pub fn run(cli: Cli) -> Result<()> {
             verify::VerifyOpts { json: args.json },
             &layout,
         ),
-        Cmd::Upgrade(args) => upgrade::run(&args.target, &layout),
+        Cmd::Upgrade(args) => {
+            if args.all {
+                upgrade::run_all(&layout)
+            } else {
+                // clap enforces exactly one of <target> / --all.
+                upgrade::run(
+                    args.target.as_deref().expect("clap enforces <target> | --all"),
+                    &layout,
+                )
+            }
+        }
         Cmd::Reinstall(args) => reinstall::run(
             &args.target,
             reinstall::ReinstallOpts { no_integrate: args.no_integrate },
@@ -390,5 +405,43 @@ fn url_path_basename(url: &str) -> Option<String> {
         None
     } else {
         Some(last.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{Args, Command, FromArgMatches};
+
+    /// Parse argv (including the binary name) against just the
+    /// `upgrade` subcommand's argument surface.
+    fn parse_upgrade(argv: &[&str]) -> std::result::Result<UpgradeArgs, clap::Error> {
+        let cmd = UpgradeArgs::augment_args(Command::new("aim"));
+        let matches = cmd.try_get_matches_from(argv)?;
+        UpgradeArgs::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn upgrade_accepts_a_bare_target() {
+        let args = parse_upgrade(&["aim", "marktext"]).unwrap();
+        assert_eq!(args.target.as_deref(), Some("marktext"));
+        assert!(!args.all);
+    }
+
+    #[test]
+    fn upgrade_accepts_all() {
+        let args = parse_upgrade(&["aim", "--all"]).unwrap();
+        assert!(args.all);
+        assert_eq!(args.target, None);
+    }
+
+    #[test]
+    fn upgrade_requires_target_or_all() {
+        assert!(parse_upgrade(&["aim"]).is_err());
+    }
+
+    #[test]
+    fn upgrade_all_conflicts_with_target() {
+        assert!(parse_upgrade(&["aim", "--all", "marktext"]).is_err());
     }
 }

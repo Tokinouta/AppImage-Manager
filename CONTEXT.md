@@ -247,6 +247,32 @@ the AlreadyInstalled check because the new key would collide with
 the old one. The user can fix this by editing the state, or by
 `aim remove` + reinstall.
 
+### Batch mode: `aim upgrade --all`
+
+`run_all` walks the state in BTreeMap order and calls the same
+`upgrade_one` pipeline per app:
+
+- Selection: only `gh:`-sourced records are candidates
+  (`gh_candidates`); local/URL/unknown sources are skipped and
+  counted, not errors — one header line announces both numbers.
+- Fault isolation: a failing app is reported (`× <key>: <error>`)
+  and the batch continues. The run ends with a summary line
+  (`summary: A upgraded, B up-to-date, C ahead, D failed`) and
+  returns `Err(UpgradeBatch)` — exit 1, `aim::error::upgrade_batch`
+  — only when at least one app failed. The per-app error is
+  abbreviated in batch mode; `aim upgrade <id>` reruns the single
+  pipeline and shows the full error chain.
+- `Outcome` (Upgraded/UpToDate/Ahead) is shared by `run` and
+  `run_all`; `run` keeps the old single-target UX (Ahead is an
+  `Err(InvalidTarget)` refusal there, a counted line in batch).
+
+Code seams (src/upgrade.rs): `run` → `upgrade_one` →
+`install_new_release`; `run_all` → `upgrade_one` → same.
+`upgrade_one` decides (resolve latest + version compare),
+`install_new_release` performs (download → identify → hash →
+atomic cache swap → icon → re-render → old-artefact removal →
+state save).
+
 ### End-to-end upgrade verified
 
 1. Faked state: key=`marktext-linux@0.21.0`, version=`0.21.0`.
@@ -263,6 +289,19 @@ the old one. The user can fix this by editing the state, or by
      true` and a fresh `installed_at_secs`
 4. `aim verify` → "OK"
 5. `aim check` → "up-to-date"
+
+Batch mode e2e (2026-11-25, live state): faked
+`CC-Switch@v4.0.40` down to `v4.0.39` (key + version field +
+nested `[apps."…".source]`/`.env` table headers — renaming only
+the top-level header corrupts the TOML), then `aim upgrade
+--all`: real download (~100 MB), atomic swap, desktop re-render
+with the Exec invariant intact (`Exec=env AIM_INTEGRATED=1
+"/…/CC-Switch@v4.0.40/AppImage" %F`), old `apps/…4.0.39/`
+gone, the other two gh: installs reported up-to-date, summary
+line printed, exit 0. Second run idempotent (0 upgraded).
+No-op path verified separately: all-up-to-date run and a
+local-only state both return Ok with the "nothing to upgrade"
+/ skip-count lines.
 
 ## Bug fix: icon filename mismatch
 
