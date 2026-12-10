@@ -8,7 +8,14 @@
 //!
 //! Both paths produce the same normalised [`Asset`] list, then
 //! [`pick_appimage`] chooses the right one.
+//!
+//! A third path answers the reverse question — "which release shipped
+//! the bytes I already have?" — by matching a recorded SHA-256 against
+//! the per-asset `digest` GitHub reports ([`find_release_by_digest`]).
+//! `aim upgrade` uses it when an install carries no recorded version
+//! to compare against.
 
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::error::{Error, Result};
@@ -29,6 +36,19 @@ pub struct Asset {
     /// Direct download URL.
     pub url: String,
     pub size_bytes: u64,
+    /// GitHub's content digest for the asset, `"sha256:<hex>"`, when
+    /// the API reports one. Assets uploaded before GitHub started
+    /// publishing digests report nothing, and an older `gh` CLI does
+    /// not expose the field at all.
+    pub digest: Option<String>,
+}
+
+/// One release with its normalised assets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    /// The git tag the release was cut from (e.g. `v1.4.304`).
+    pub tag: String,
+    pub assets: Vec<Asset>,
 }
 
 /// Parse a `gh:owner/repo` or `gh:owner/repo@version` reference.
@@ -269,15 +289,7 @@ fn try_gh_cli(r: &GhRef) -> Result<(String, Vec<Asset>)> {
     })?;
 
     let tag = parsed.tag_name.unwrap_or_else(|| "latest".to_string());
-    let assets = parsed
-        .assets
-        .into_iter()
-        .map(|a| Asset {
-            name: a.name,
-            url: a.browser_download_url,
-            size_bytes: a.size,
-        })
-        .collect();
+    let assets = parsed.assets.into_iter().map(GhCliAsset::into_asset).collect();
     Ok((tag, assets))
 }
 
@@ -296,16 +308,37 @@ struct GhCliAsset {
     /// `"browserDownloadUrl"`. We accept both via alias.
     #[serde(alias = "url", alias = "browserDownloadUrl")]
     browser_download_url: String,
+    /// Only `gh` versions that know the field emit it.
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+impl GhCliAsset {
+    fn into_asset(self) -> Asset {
+        Asset {
+            name: self.name,
+            url: self.browser_download_url,
+            size_bytes: self.size,
+            digest: self.digest,
+        }
+    }
 }
 
 // ─── REST path ───────────────────────────────────────────────────────
 
 fn try_rest(r: &GhRef) -> Result<(String, Vec<Asset>)> {
-    let url = format!(
-        "https://api.github.com/repos/{}/{}/releases/latest",
+    let release = rest_get::<RestRelease>(&format!(
+        "repos/{}/{}/releases/latest",
         r.owner, r.repo
-    );
+    ))?
+    .into_release();
+    Ok((release.tag, release.assets))
+}
 
+/// GET a GitHub REST path (`repos/{owner}/{repo}/…`) and parse the
+/// JSON body.
+fn rest_get<T: DeserializeOwned>(path: &str) -> Result<T> {
+    let url = format!("https://api.github.com/{path}");
     let mut req = ureq::get(&url)
         .set("Accept", "application/vnd.github+json")
         .set("User-Agent", "aim/0.1");
@@ -322,23 +355,10 @@ fn try_rest(r: &GhRef) -> Result<(String, Vec<Asset>)> {
         message: format!("GitHub REST request failed: {e}"),
     })?;
 
-    let parsed: RestRelease = resp
-        .into_json()
-        .map_err(|e| Error::Download {
-            url: url.clone(),
-            message: format!("could not parse GitHub response: {e}"),
-        })?;
-
-    let assets = parsed
-        .assets
-        .into_iter()
-        .map(|a| Asset {
-            name: a.name,
-            url: a.browser_download_url,
-            size_bytes: a.size,
-        })
-        .collect();
-    Ok((parsed.tag_name, assets))
+    resp.into_json::<T>().map_err(|e| Error::Download {
+        url,
+        message: format!("could not parse GitHub response: {e}"),
+    })
 }
 
 fn gh_auth_token() -> Option<String> {
@@ -361,7 +381,17 @@ fn gh_auth_token() -> Option<String> {
 #[derive(Debug, Deserialize)]
 struct RestRelease {
     tag_name: String,
+    #[serde(default)]
     assets: Vec<RestAsset>,
+}
+
+impl RestRelease {
+    fn into_release(self) -> Release {
+        Release {
+            tag: self.tag_name,
+            assets: self.assets.into_iter().map(RestAsset::into_asset).collect(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -369,6 +399,94 @@ struct RestAsset {
     name: String,
     size: u64,
     browser_download_url: String,
+    /// `null` for assets uploaded before GitHub published digests.
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+impl RestAsset {
+    fn into_asset(self) -> Asset {
+        Asset {
+            name: self.name,
+            url: self.browser_download_url,
+            size_bytes: self.size,
+            digest: self.digest,
+        }
+    }
+}
+
+// ─── installed-version recovery by digest ────────────────────────────
+
+/// How many 100-release pages of `/releases` the digest search walks
+/// before giving up. Releases come back newest-first, so a bounded
+/// window keeps a repo with thousands of releases from turning one
+/// `aim upgrade` into a crawl of its whole history.
+pub const DIGEST_SEARCH_PAGES: usize = 10;
+
+/// Normalise a GitHub asset `digest` to bare lowercase hex.
+///
+/// GitHub reports `"sha256:<hex>"`. A different algorithm prefix, a
+/// missing digest, or anything that isn't 64 hex digits yields `None`,
+/// so it can never be compared against a recorded SHA-256.
+#[must_use]
+pub fn normalize_digest(digest: Option<&str>) -> Option<String> {
+    let raw = digest?.trim();
+    let hex = match raw.split_once(':') {
+        Some((algo, rest)) if algo.trim().eq_ignore_ascii_case("sha256") => rest.trim(),
+        Some(_) => return None,
+        None => raw,
+    };
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Find the release whose assets include the file with SHA-256
+/// `sha256`, scanning in the order given (the REST API returns newest
+/// first). When several releases ship byte-identical assets the first
+/// — i.e. newest — wins: that is the version an up-to-date install
+/// should compare against.
+#[must_use]
+pub fn release_for_digest<'a>(releases: &'a [Release], sha256: &str) -> Option<&'a Release> {
+    let wanted = sha256.trim();
+    releases.iter().find(|r| {
+        r.assets.iter().any(|a| {
+            normalize_digest(a.digest.as_deref())
+                .is_some_and(|d| d.eq_ignore_ascii_case(wanted))
+        })
+    })
+}
+
+/// Find the release that shipped the file with SHA-256 `sha256`.
+///
+/// Walks `/repos/{owner}/{repo}/releases` newest-first, at most
+/// [`DIGEST_SEARCH_PAGES`] pages, and returns the first release with a
+/// matching asset digest. `Ok(None)` means "not in the searched
+/// window"; the caller decides how to report that.
+pub fn find_release_by_digest(r: &GhRef, sha256: &str) -> Result<Option<Release>> {
+    for page in 1..=DIGEST_SEARCH_PAGES {
+        let path = format!(
+            "repos/{}/{}/releases?per_page=100&page={page}",
+            r.owner, r.repo
+        );
+        let releases: Vec<Release> = rest_get::<Vec<RestRelease>>(&path)?
+            .into_iter()
+            .map(RestRelease::into_release)
+            .collect();
+        if releases.is_empty() {
+            break;
+        }
+        let short_page = releases.len() < 100;
+        if let Some(found) = release_for_digest(&releases, sha256) {
+            return Ok(Some(found.clone()));
+        }
+        if short_page {
+            break;
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -380,8 +498,28 @@ mod tests {
             name: name.to_string(),
             url: format!("https://example.com/{name}"),
             size_bytes: size,
+            digest: None,
         }
     }
+
+    fn asset_with_digest(name: &str, size: u64, digest: &str) -> Asset {
+        Asset {
+            digest: Some(digest.to_string()),
+            ..asset(name, size)
+        }
+    }
+
+    fn release(tag: &str, assets: Vec<Asset>) -> Release {
+        Release {
+            tag: tag.to_string(),
+            assets,
+        }
+    }
+
+    /// SHA-256 of the real `orca-linux.AppImage` from `stablyai/orca`
+    /// v1.4.304.
+    const ORCA_SHA: &str = "c4700f9354f226fe41f6100e42da28f9a1d154eade7743cbb151a641c04b572c";
+    const OTHER_SHA: &str = "9033b388730ca297cbd01656321cd1cb56a71b75596eeb75c642c192feeeb44c";
 
     #[test]
     fn parse_basic() {
@@ -572,5 +710,174 @@ mod tests {
         ];
         let chosen = pick_appimage(&assets).unwrap();
         assert_eq!(chosen.name, "Foo.AppImage");
+    }
+
+    #[test]
+    fn normalize_digest_accepts_github_form() {
+        let d = normalize_digest(Some(&format!("sha256:{ORCA_SHA}")));
+        assert_eq!(d.as_deref(), Some(ORCA_SHA));
+    }
+
+    #[test]
+    fn normalize_digest_lowercases_and_trims() {
+        let upper = ORCA_SHA.to_ascii_uppercase();
+        let d = normalize_digest(Some(&format!("  SHA256:{upper}  ")));
+        assert_eq!(d.as_deref(), Some(ORCA_SHA));
+    }
+
+    #[test]
+    fn normalize_digest_accepts_bare_hex() {
+        assert_eq!(normalize_digest(Some(ORCA_SHA)).as_deref(), Some(ORCA_SHA));
+    }
+
+    #[test]
+    fn normalize_digest_rejects_everything_that_is_not_a_sha256() {
+        assert_eq!(normalize_digest(None), None);
+        assert_eq!(normalize_digest(Some("")), None);
+        assert_eq!(normalize_digest(Some("sha256:")), None);
+        assert_eq!(normalize_digest(Some(&format!("sha512:{ORCA_SHA}"))), None);
+        assert_eq!(normalize_digest(Some("sha256:deadbeef")), None);
+        assert_eq!(
+            normalize_digest(Some(&format!("sha256:{}", "z".repeat(64)))),
+            None
+        );
+    }
+
+    #[test]
+    fn release_for_digest_finds_the_newest_release() {
+        let releases = vec![
+            release(
+                "v1.4.304",
+                vec![asset_with_digest(
+                    "orca-linux.AppImage",
+                    10,
+                    &format!("sha256:{ORCA_SHA}"),
+                )],
+            ),
+            release(
+                "v1.4.302",
+                vec![asset_with_digest(
+                    "orca-linux.AppImage",
+                    9,
+                    &format!("sha256:{OTHER_SHA}"),
+                )],
+            ),
+        ];
+        let found = release_for_digest(&releases, ORCA_SHA).expect("digest is present");
+        assert_eq!(found.tag, "v1.4.304");
+    }
+
+    #[test]
+    fn release_for_digest_finds_an_older_release() {
+        let releases = vec![
+            release(
+                "v1.4.304",
+                vec![asset_with_digest(
+                    "orca-linux.AppImage",
+                    10,
+                    &format!("sha256:{OTHER_SHA}"),
+                )],
+            ),
+            release(
+                "v1.4.302",
+                vec![asset_with_digest(
+                    "orca-linux.AppImage",
+                    9,
+                    &format!("sha256:{ORCA_SHA}"),
+                )],
+            ),
+        ];
+        let found = release_for_digest(&releases, ORCA_SHA).expect("digest is present");
+        assert_eq!(found.tag, "v1.4.302");
+    }
+
+    #[test]
+    fn release_for_digest_prefers_the_newest_of_identical_assets() {
+        // Two releases re-ship the exact same bytes. The first entry
+        // (newest, as the API returns them) wins so an install of
+        // those bytes reads as up-to-date rather than as a needless
+        // re-download.
+        let same = format!("sha256:{ORCA_SHA}");
+        let releases = vec![
+            release("v1.4.304", vec![asset_with_digest("a.AppImage", 10, &same)]),
+            release("v1.4.303", vec![asset_with_digest("a.AppImage", 10, &same)]),
+        ];
+        let found = release_for_digest(&releases, ORCA_SHA).expect("digest is present");
+        assert_eq!(found.tag, "v1.4.304");
+    }
+
+    #[test]
+    fn release_for_digest_ignores_missing_and_foreign_digests() {
+        let releases = vec![
+            release("v1.4.304", vec![asset("orca-linux.AppImage", 10)]),
+            release(
+                "v1.4.302",
+                vec![asset_with_digest(
+                    "orca-linux.AppImage",
+                    9,
+                    &format!("sha512:{ORCA_SHA}"),
+                )],
+            ),
+        ];
+        assert!(release_for_digest(&releases, ORCA_SHA).is_none());
+        assert!(release_for_digest(&[], ORCA_SHA).is_none());
+    }
+
+    #[test]
+    fn release_for_digest_is_case_insensitive_on_the_recorded_sha() {
+        let releases = vec![release(
+            "v1.4.304",
+            vec![asset_with_digest(
+                "orca-linux.AppImage",
+                10,
+                &format!("sha256:{ORCA_SHA}"),
+            )],
+        )];
+        let upper = ORCA_SHA.to_ascii_uppercase();
+        let found = release_for_digest(&releases, &upper).expect("digest is present");
+        assert_eq!(found.tag, "v1.4.304");
+    }
+
+    #[test]
+    fn rest_release_list_parses_asset_digests() {
+        // Wire contract for the `/releases` list endpoint: `digest` is
+        // `"sha256:<hex>"` on newer assets and `null` (or absent) on
+        // older ones.
+        let json = format!(
+            r#"[
+              {{"tag_name":"v2","assets":[
+                 {{"name":"a.AppImage","size":1,"browser_download_url":"https://x/a","digest":"sha256:{ORCA_SHA}"}}]}},
+              {{"tag_name":"v1","assets":[
+                 {{"name":"b.AppImage","size":2,"browser_download_url":"https://x/b","digest":null}},
+                 {{"name":"c.AppImage","size":3,"browser_download_url":"https://x/c"}}]}}
+            ]"#
+        );
+        let parsed: Vec<RestRelease> = serde_json::from_str(&json).unwrap();
+        let releases: Vec<Release> = parsed.into_iter().map(RestRelease::into_release).collect();
+        assert_eq!(releases.len(), 2);
+        assert_eq!(
+            releases[0].assets[0].digest.as_deref(),
+            Some(format!("sha256:{ORCA_SHA}").as_str())
+        );
+        assert!(releases[1].assets[0].digest.is_none());
+        assert!(releases[1].assets[1].digest.is_none());
+        let found = release_for_digest(&releases, ORCA_SHA).expect("digest is present");
+        assert_eq!(found.tag, "v2");
+    }
+
+    /// Live check against `stablyai/orca`: the digest of the asset in
+    /// the latest release must resolve back to that release. Read-only
+    /// (release metadata via the REST API); run with
+    /// `cargo test -- --ignored`.
+    #[test]
+    #[ignore = "hits the network via the GitHub REST API"]
+    fn find_release_by_digest_against_live_orca() {
+        let r = parse("gh:stablyai/orca").unwrap();
+        let (tag, asset) = resolve_release(&r).expect("orca publishes an AppImage");
+        let digest = asset.digest.clone().expect("latest orca asset has a digest");
+        let found = find_release_by_digest(&r, &normalize_digest(Some(&digest)).unwrap())
+            .expect("release list is reachable")
+            .expect("the latest asset's digest is in the release list");
+        assert_eq!(found.tag, tag);
     }
 }

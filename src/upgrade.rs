@@ -1,8 +1,16 @@
 //! `aim upgrade` — replace an installed `AppImage` with a newer
 //! release. Currently supports `gh:` sources only.
+//!
+//! The installed version is not always recorded: an `AppImage` whose
+//! filename carries no version (orca's `orca-linux.AppImage`) is
+//! identified with `version: None`. Rather than refusing to compare,
+//! the upgrade looks the installed file's SHA-256 up in GitHub's
+//! per-asset `digest` fields and compares against the tag of the
+//! release that shipped those bytes.
 
 use std::cmp::Ordering;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::desktop;
@@ -90,7 +98,7 @@ pub enum Outcome {
 pub fn run(target: &str, layout: &Layout) -> Result<()> {
     let mut state = State::load(&layout.state_file)?;
     let (old_key, old_record) = state.lookup(target)?;
-    match upgrade_one(&mut state, &old_key, &old_record, layout)? {
+    match upgrade_one(&Github, &mut state, &old_key, &old_record, layout)? {
         Outcome::Upgraded { from, to, sha12 } => {
             println!("upgraded {from} → {to} (sha256={sha12})");
         }
@@ -145,7 +153,7 @@ pub fn run_all(layout: &Layout) -> Result<()> {
             // (or removed concurrently); nothing to do.
             continue;
         };
-        match upgrade_one(&mut state, key, &record, layout) {
+        match upgrade_one(&Github, &mut state, key, &record, layout) {
             Ok(Outcome::Upgraded { from, to, sha12 }) => {
                 println!("upgraded {from} → {to} (sha256={sha12})");
                 upgraded += 1;
@@ -190,11 +198,97 @@ fn gh_candidates(state: &State) -> Vec<String> {
         .collect()
 }
 
+/// The network legs of an upgrade, behind a seam so the version
+/// comparison and the re-key / in-place state machine can be tested
+/// without touching GitHub.
+trait Upstream {
+    /// Resolve the latest release: its tag and the asset to install.
+    fn latest(&self, r: &gh::GhRef) -> Result<(String, gh::Asset)>;
+    /// Find the release that shipped a file with this SHA-256, if
+    /// any. `Ok(None)` means "not in the searched window".
+    fn find_by_digest(&self, r: &gh::GhRef, sha256: &str) -> Result<Option<gh::Release>>;
+    /// Materialise `asset` in `cache_dir`.
+    fn fetch(&self, asset: &gh::Asset, cache_dir: &Path) -> Result<download::Downloaded>;
+}
+
+/// The real thing: GitHub for metadata, plain HTTP for the asset.
+struct Github;
+
+impl Upstream for Github {
+    fn latest(&self, r: &gh::GhRef) -> Result<(String, gh::Asset)> {
+        gh::resolve_release(r)
+    }
+
+    fn find_by_digest(&self, r: &gh::GhRef, sha256: &str) -> Result<Option<gh::Release>> {
+        gh::find_release_by_digest(r, sha256)
+    }
+
+    fn fetch(&self, asset: &gh::Asset, cache_dir: &Path) -> Result<download::Downloaded> {
+        download::download(&asset.url, cache_dir, Some(&asset.name))
+    }
+}
+
+/// Which release the installed file came from, as far as we can tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalVersion {
+    /// The record carries a usable `version`.
+    Recorded(String),
+    /// The record has no usable version, but the installed file's
+    /// SHA-256 matched the `digest` of an asset in an upstream
+    /// release, so that release's tag stands in for it.
+    Recovered(String),
+    /// Neither the record nor the release digests identify it.
+    Unknown,
+}
+
+impl LocalVersion {
+    fn tag(&self) -> Option<&str> {
+        match self {
+            Self::Recorded(t) | Self::Recovered(t) => Some(t),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Decide which release the installed file came from.
+///
+/// A recorded version that parses wins outright — no network call.
+/// Otherwise the installed file's SHA-256 is looked up among the
+/// upstream release digests, which recovers a version for `AppImages`
+/// whose filename never carried one. A digest miss is not an error:
+/// it just leaves the version unknown, and the caller reports that it
+/// cannot compare.
+fn local_version(
+    net: &dyn Upstream,
+    gh_ref: &gh::GhRef,
+    record: &AppRecord,
+) -> Result<LocalVersion> {
+    if let Some(v) = record
+        .version
+        .as_deref()
+        .filter(|v| parse_version(v).is_some())
+    {
+        return Ok(LocalVersion::Recorded(v.to_string()));
+    }
+
+    let sha = record.sha256.trim();
+    if sha.is_empty() {
+        return Ok(LocalVersion::Unknown);
+    }
+    Ok(net
+        .find_by_digest(gh_ref, sha)?
+        .map_or(LocalVersion::Unknown, |release| {
+            LocalVersion::Recovered(release.tag)
+        }))
+}
+
 /// Upgrade one install. `state` is mutated and saved only when a
 /// new release is actually installed; "up-to-date" and "ahead"
-/// leave everything untouched. Network is touched once, to resolve
-/// the latest release.
+/// leave everything untouched. Network is touched to resolve the
+/// latest release, plus once more to look the installed file's
+/// digest up when the record carries no usable version.
 fn upgrade_one(
+    net: &dyn Upstream,
     state: &mut State,
     old_key: &str,
     old_record: &AppRecord,
@@ -221,20 +315,19 @@ fn upgrade_one(
         repo: repo.clone(),
         version: None,
     };
-    let (upstream_tag, asset) = gh::resolve_release(&gh_ref)?;
+    let (upstream_tag, asset) = net.latest(&gh_ref)?;
 
     // 3. Compare versions. Bail early for up-to-date / ahead.
-    let local_v = parse_version(old_record.version.as_deref().unwrap_or(""));
+    let local = local_version(net, &gh_ref, old_record)?;
+    let local_tag = local.tag();
+    let local_v = local_tag.and_then(parse_version);
     let upstream_v = parse_version(&upstream_tag);
     match (local_v, upstream_v) {
         (Some(l), Some(u)) => match compare(&l, &u) {
             Ordering::Equal => return Ok(Outcome::UpToDate { tag: upstream_tag }),
             Ordering::Greater => {
                 return Ok(Outcome::Ahead {
-                    local: old_record
-                        .version
-                        .clone()
-                        .unwrap_or_else(|| "?".to_string()),
+                    local: local_tag.unwrap_or("?").to_string(),
                     upstream: upstream_tag,
                 });
             }
@@ -243,14 +336,15 @@ fn upgrade_one(
         _ => {
             return Err(Error::InvalidTarget {
                 message: format!(
-                    "cannot compare versions: local={:?} upstream={upstream_tag}",
-                    old_record.version
+                    "cannot compare versions: local={} upstream={upstream_tag}",
+                    local_tag
+                        .unwrap_or("<unknown: no recorded version and no matching release digest>")
                 ),
             });
         }
     }
     eprintln!("upgrading {old_key} → {} ({upstream_tag})", asset.name);
-    install_new_release(state, old_key, old_record, layout, &owner, &repo, &asset)
+    install_new_release(net, state, old_key, old_record, layout, &gh_ref, &asset)
 }
 
 /// Download `asset` and atomically swap it in as the replacement
@@ -258,17 +352,17 @@ fn upgrade_one(
 /// cache-swap → re-render → state-update pipeline (steps 4-13
 /// below). Mutates and saves `state` only on success.
 fn install_new_release(
+    net: &dyn Upstream,
     state: &mut State,
     old_key: &str,
     old_record: &AppRecord,
     layout: &Layout,
-    owner: &str,
-    repo: &str,
+    gh_ref: &gh::GhRef,
     asset: &gh::Asset,
 ) -> Result<Outcome> {
     // 4. Download the new asset.
     let cache_dir = layout.data_dir.join("downloads");
-    let dl = download::download(&asset.url, &cache_dir, Some(&asset.name))?;
+    let dl = net.fetch(asset, &cache_dir)?;
 
     // 5. Identify the new AppImage (may have a different id or
     //    version than the asset filename suggests).
@@ -280,8 +374,13 @@ fn install_new_release(
         None => new_id.clone(),
     };
 
-    // 6. Bail if the new key already exists in state.
-    if state.apps.contains_key(&new_key) {
+    // 6. Bail if the new key already exists in state — unless it is
+    //    this very install's key. An in-place upgrade (the new file
+    //    identifies to the same id@version, e.g. a version-less
+    //    AppImage, or a release re-cut under the same tag) replaces
+    //    the cached file under the unchanged key.
+    let in_place = new_key == old_key;
+    if !in_place && state.apps.contains_key(&new_key) {
         return Err(Error::AlreadyInstalled {
             id: new_id,
             version: new_version.unwrap_or_else(|| "?".to_string()),
@@ -303,8 +402,8 @@ fn install_new_release(
         size_bytes: new_size,
         integrated: old_record.integrated,
         source: Source::Gh {
-            owner: owner.to_string(),
-            repo: repo.to_string(),
+            owner: gh_ref.owner.clone(),
+            repo: gh_ref.repo.clone(),
         },
         icon_size_px: None,
         icon_path: None,
@@ -357,11 +456,14 @@ fn install_new_release(
     //     failure leaves the system in a state with the new
     //     artefacts + the old key still pointing at the new
     //     cache; the user can `aim remove <new>` and re-install.
-    if old_record.integrated {
-        staging::remove_any(&layout.desktop_file(old_key));
-        staging::remove_any(&layout.bin_link(old_key));
-    }
-    if old_key != new_key {
+    //     An in-place upgrade has already overwritten both the
+    //     artefacts and the cached file above, so there is nothing
+    //     old left to clean up.
+    if !in_place {
+        if old_record.integrated {
+            staging::remove_any(&layout.desktop_file(old_key));
+            staging::remove_any(&layout.bin_link(old_key));
+        }
         let old_app_dir = layout.app_dir(old_key);
         if old_app_dir.exists() {
             let _ = std::fs::remove_dir_all(&old_app_dir);
@@ -534,5 +636,339 @@ mod tests {
     #[test]
     fn compare_greater() {
         assert_eq!(compare(&[1, 1, 0], &[1, 0, 5]), Ordering::Greater);
+    }
+
+    // ─── version recovery + in-place upgrade ────────────────────────
+
+    /// SHA-256 of the "old" release asset in the fixtures below.
+    const SHA_OLD: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    /// SHA-256 of the "new" release asset in the fixtures below.
+    const SHA_NEW: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    fn gh_record(id: &str, version: Option<&str>, sha256: &str) -> AppRecord {
+        AppRecord {
+            id: id.to_string(),
+            version: version.map(str::to_string),
+            sha256: sha256.to_string(),
+            source: Source::Gh {
+                owner: "o".to_string(),
+                repo: "r".to_string(),
+            },
+            ..record(Source::Unknown)
+        }
+    }
+
+    fn asset(name: &str, digest: Option<&str>) -> gh::Asset {
+        gh::Asset {
+            name: name.to_string(),
+            url: format!("https://example.invalid/{name}"),
+            size_bytes: 4096,
+            digest: digest.map(str::to_string),
+        }
+    }
+
+    fn release(tag: &str, name: &str, sha256: &str) -> gh::Release {
+        gh::Release {
+            tag: tag.to_string(),
+            assets: vec![asset(name, Some(&format!("sha256:{sha256}")))],
+        }
+    }
+
+    /// A minimal type-2 `AppImage`: ELF magic plus the `AI\x02` marker
+    /// `identity::identify` looks for. Nothing in it is a real
+    /// executable, so the `--appimage-extract` probe fails and
+    /// identification falls back to the filename.
+    fn fake_appimage_bytes() -> Vec<u8> {
+        let mut bytes = vec![0x7f, b'E', b'L', b'F', 0x02, 0x01, 0x01, 0x00, b'A', b'I', 0x02];
+        bytes.resize(4096, 0);
+        bytes
+    }
+
+    /// Network stand-in: answers from fixtures, writes the "download"
+    /// into the cache dir, and counts what it was asked.
+    struct FakeUpstream {
+        latest_tag: String,
+        latest_asset: gh::Asset,
+        /// Releases the digest search can see, newest first.
+        releases: Vec<gh::Release>,
+        payload: Vec<u8>,
+        digest_lookups: std::cell::Cell<usize>,
+        fetches: std::cell::Cell<usize>,
+    }
+
+    impl FakeUpstream {
+        fn new(latest_tag: &str, asset_name: &str) -> Self {
+            Self::with_releases(latest_tag, asset_name, Vec::new())
+        }
+
+        fn with_releases(latest_tag: &str, asset_name: &str, releases: Vec<gh::Release>) -> Self {
+            Self {
+                latest_tag: latest_tag.to_string(),
+                latest_asset: asset(asset_name, None),
+                releases,
+                payload: fake_appimage_bytes(),
+                digest_lookups: std::cell::Cell::new(0),
+                fetches: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Upstream for FakeUpstream {
+        fn latest(&self, _r: &gh::GhRef) -> Result<(String, gh::Asset)> {
+            Ok((self.latest_tag.clone(), self.latest_asset.clone()))
+        }
+
+        fn find_by_digest(&self, _r: &gh::GhRef, sha256: &str) -> Result<Option<gh::Release>> {
+            self.digest_lookups.set(self.digest_lookups.get() + 1);
+            Ok(gh::release_for_digest(&self.releases, sha256).cloned())
+        }
+
+        fn fetch(&self, asset: &gh::Asset, cache_dir: &Path) -> Result<download::Downloaded> {
+            self.fetches.set(self.fetches.get() + 1);
+            std::fs::create_dir_all(cache_dir)?;
+            let path = cache_dir.join(&asset.name);
+            std::fs::write(&path, &self.payload)?;
+            let mut perm = std::fs::metadata(&path)?.permissions();
+            perm.set_mode(0o755);
+            std::fs::set_permissions(&path, perm)?;
+            Ok(download::Downloaded {
+                path,
+                size_bytes: self.payload.len() as u64,
+            })
+        }
+    }
+
+    #[test]
+    fn upgrade_is_up_to_date_when_the_digest_matches_the_latest_release() {
+        // orca's shape: no recorded version, but the installed file's
+        // SHA-256 is the digest of the latest release's asset. The
+        // recovered tag equals upstream, so nothing is downloaded.
+        let home = fresh_home();
+        let layout = Layout::with_home(home.clone());
+        let rec = gh_record("orca-linux", None, SHA_OLD);
+        let key = rec.key();
+        let mut state = State::new();
+        state.apps.insert(key.clone(), rec.clone());
+
+        let net = FakeUpstream::with_releases(
+            "v1.4.304",
+            "orca-linux.AppImage",
+            vec![
+                release("v1.4.304", "orca-linux.AppImage", SHA_OLD),
+                release("v1.4.302", "orca-linux.AppImage", SHA_NEW),
+            ],
+        );
+
+        let outcome = upgrade_one(&net, &mut state, &key, &rec, &layout).unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::UpToDate {
+                tag: "v1.4.304".to_string()
+            }
+        );
+        assert_eq!(net.digest_lookups.get(), 1);
+        assert_eq!(net.fetches.get(), 0);
+        // State untouched by an up-to-date install.
+        assert_eq!(state.apps[&key].sha256, SHA_OLD);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn upgrade_recovers_a_version_less_install_and_replaces_it_in_place() {
+        // The installed file's digest belongs to an *older* release,
+        // so the upgrade proceeds. The downloaded file identifies to
+        // `orca-linux` with no version, exactly like the old one, so
+        // the key does not change: the cached file is replaced under
+        // the same key instead of tripping AlreadyInstalled.
+        let home = fresh_home();
+        let layout = Layout::with_home(home.clone());
+        let rec = gh_record("orca-linux", None, SHA_OLD);
+        let key = rec.key();
+        assert_eq!(key, "orca-linux");
+
+        let app_dir = layout.app_dir(&key);
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("AppImage"), b"stale").unwrap();
+
+        let mut state = State::new();
+        state.apps.insert(key.clone(), rec.clone());
+
+        let net = FakeUpstream::with_releases(
+            "v1.4.304",
+            "orca-linux.AppImage",
+            vec![
+                release("v1.4.304", "orca-linux.AppImage", SHA_NEW),
+                release("v1.4.302", "orca-linux.AppImage", SHA_OLD),
+            ],
+        );
+
+        let outcome = upgrade_one(&net, &mut state, &key, &rec, &layout).unwrap();
+        match outcome {
+            Outcome::Upgraded { from, to, .. } => {
+                assert_eq!(from, key);
+                assert_eq!(to, key);
+            }
+            other => panic!("expected an upgrade, got {other:?}"),
+        }
+        assert_eq!(net.digest_lookups.get(), 1);
+        assert_eq!(net.fetches.get(), 1);
+
+        // Same single key, now recording the new file.
+        assert_eq!(state.apps.len(), 1);
+        let placed = app_dir.join("AppImage");
+        assert_eq!(std::fs::read(&placed).unwrap(), net.payload);
+        let (sha, size) = hash::hash_file(&placed).unwrap();
+        let new_rec = &state.apps[&key];
+        assert_eq!(new_rec.sha256, sha);
+        assert_eq!(new_rec.size_bytes, size);
+        assert_eq!(new_rec.version, None);
+        assert!(matches!(new_rec.source, Source::Gh { .. }));
+
+        // And it was persisted, not just held in memory.
+        let reloaded = State::load(&layout.state_file).unwrap();
+        assert_eq!(reloaded.apps[&key].sha256, sha);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn upgrade_in_place_keeps_the_key_and_skips_old_cleanup() {
+        // Old key `app@1.1.0`; the downloaded file identifies to the
+        // same id@version (a release re-cut under a newer tag without
+        // bumping the embedded version). The old app dir must survive
+        // — it *is* the new one — and the record's own key must not be
+        // treated as a collision.
+        let home = fresh_home();
+        let layout = Layout::with_home(home.clone());
+        let rec = gh_record("app", Some("1.1.0"), SHA_OLD);
+        let key = rec.key();
+        assert_eq!(key, "app@1.1.0");
+
+        let app_dir = layout.app_dir(&key);
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::write(app_dir.join("AppImage"), b"stale").unwrap();
+
+        let mut state = State::new();
+        state.apps.insert(key.clone(), rec.clone());
+
+        let net = FakeUpstream::new("v1.2.0", "app-1.1.0.AppImage");
+        let outcome = upgrade_one(&net, &mut state, &key, &rec, &layout).unwrap();
+        match outcome {
+            Outcome::Upgraded { from, to, .. } => {
+                assert_eq!(from, key);
+                assert_eq!(to, key);
+            }
+            other => panic!("expected an upgrade, got {other:?}"),
+        }
+        // A recorded, parseable version means no digest lookup.
+        assert_eq!(net.digest_lookups.get(), 0);
+        assert_eq!(state.apps.len(), 1);
+        assert_eq!(
+            std::fs::read(app_dir.join("AppImage")).unwrap(),
+            net.payload
+        );
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn upgrade_still_refuses_a_foreign_key_collision() {
+        // The new file identifies to `app@1.1.0`, a key another
+        // install owns. That is a genuine conflict, not an in-place
+        // upgrade, and must still be refused with nothing re-keyed.
+        let home = fresh_home();
+        let layout = Layout::with_home(home.clone());
+        let rec = gh_record("app", Some("1.0.0"), SHA_OLD);
+        let key = rec.key();
+        let mut state = State::new();
+        state.apps.insert(key.clone(), rec.clone());
+        state.apps.insert(
+            "app@1.1.0".to_string(),
+            gh_record("app", Some("1.1.0"), SHA_NEW),
+        );
+
+        let net = FakeUpstream::new("v1.1.0", "app-1.1.0.AppImage");
+        let err = upgrade_one(&net, &mut state, &key, &rec, &layout).unwrap_err();
+        assert!(
+            matches!(err, Error::AlreadyInstalled { .. }),
+            "expected AlreadyInstalled, got {err:?}"
+        );
+        assert_eq!(state.apps.len(), 2);
+        assert!(state.apps.contains_key(&key));
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn upgrade_reports_when_no_version_can_be_determined() {
+        // No recorded version and the digest is in no release: the
+        // comparison is impossible, and saying so beats guessing.
+        let home = fresh_home();
+        let layout = Layout::with_home(home.clone());
+        let rec = gh_record("mystery", None, SHA_OLD);
+        let key = rec.key();
+        let mut state = State::new();
+        state.apps.insert(key.clone(), rec.clone());
+
+        let net = FakeUpstream::with_releases(
+            "v2.0.0",
+            "mystery.AppImage",
+            vec![release("v2.0.0", "mystery.AppImage", SHA_NEW)],
+        );
+        let err = upgrade_one(&net, &mut state, &key, &rec, &layout).unwrap_err();
+        match err {
+            Error::InvalidTarget { message } => {
+                assert!(message.contains("cannot compare versions"), "{message}");
+                assert!(
+                    message.contains("no matching release digest"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected InvalidTarget, got {other:?}"),
+        }
+        assert_eq!(net.fetches.get(), 0);
+        assert_eq!(state.apps.len(), 1);
+
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn upgrade_falls_back_to_digests_when_the_recorded_version_is_unparseable() {
+        // `version: Some("latest")` parses to nothing, so the digest
+        // lookup is the only way to compare. The recovered tag lags
+        // upstream, so the install is upgraded — and re-keyed, because
+        // the downloaded file identifies to a version-less `orca-linux`
+        // rather than the bogus `orca-linux@latest`.
+        let home = fresh_home();
+        let layout = Layout::with_home(home.clone());
+        let rec = gh_record("orca-linux", Some("latest"), SHA_OLD);
+        let key = rec.key();
+        assert_eq!(key, "orca-linux@latest");
+        let mut state = State::new();
+        state.apps.insert(key.clone(), rec.clone());
+
+        let net = FakeUpstream::with_releases(
+            "v1.4.304",
+            "orca-linux.AppImage",
+            vec![
+                release("v1.4.304", "orca-linux.AppImage", SHA_NEW),
+                release("v1.4.302", "orca-linux.AppImage", SHA_OLD),
+            ],
+        );
+
+        let outcome = upgrade_one(&net, &mut state, &key, &rec, &layout).unwrap();
+        match outcome {
+            Outcome::Upgraded { from, to, .. } => {
+                assert_eq!(from, "orca-linux@latest");
+                assert_eq!(to, "orca-linux");
+            }
+            other => panic!("expected an upgrade, got {other:?}"),
+        }
+        assert_eq!(net.digest_lookups.get(), 1);
+        assert!(!state.apps.contains_key("orca-linux@latest"));
+        assert!(state.apps.contains_key("orca-linux"));
+
+        std::fs::remove_dir_all(&home).ok();
     }
 }
