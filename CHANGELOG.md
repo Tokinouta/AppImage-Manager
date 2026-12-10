@@ -4,6 +4,28 @@ All notable changes to `aim` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] — 2026-12-10
+
+### Fixed
+
+- **`aim upgrade` no longer gives up on installs with no recorded
+  version.** An AppImage whose filename carries no version (orca
+  ships `orca-linux.AppImage`) is stored with `version = None`, and
+  the version comparison used to fail with `cannot compare
+  versions: local=None upstream=v1.4.304`. The installed file's
+  SHA-256 is now matched against GitHub's per-asset `digest` to find
+  the release that shipped it, and that release's tag is compared
+  against upstream. The lookup only runs when the recorded version
+  is missing or unparseable, and it walks at most the newest 1000
+  releases.
+- **In-place upgrades.** When the downloaded release identifies to
+  the same `id@version` as the install it replaces — a version-less
+  AppImage, or a release re-cut under the same tag — the cached file
+  is swapped under the unchanged key instead of failing with
+  `AlreadyInstalled`, and the old app directory is left alone
+  because it *is* the new one. A collision with a *different*
+  install's key is still refused.
+
 ## [0.4.0] — 2026-12-10
 
 ### Removed

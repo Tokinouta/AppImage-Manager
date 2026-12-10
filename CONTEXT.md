@@ -232,10 +232,12 @@ field is read as `tagName` (gh's output) instead of `tag_name`.
        `categories`).
   - On `up-to-date`: prints "already up-to-date (<tag>)", no-op.
   - On `ahead of upstream`: refuses (no downgrade).
-  - On unparseable versions: errors with a clear message; does
-    not download.
+  - On a missing or unparseable recorded version: falls back to the
+    digest lookup described below; when that finds nothing either,
+    errors with a clear message and does not download.
   - On `AlreadyInstalled` collision (new key already in state):
-    errors; user must `aim remove <new>` first.
+    errors; user must `aim remove <new>` first — unless the new key
+    is this install's own key (in-place upgrade, see below).
 
 ### Edge case: state key vs. version field
 
@@ -246,6 +248,54 @@ record says `version = "0.21.0"`) to upstream 0.22.0 will hit
 the AlreadyInstalled check because the new key would collide with
 the old one. The user can fix this by editing the state, or by
 `aim remove` + reinstall.
+
+### Version recovery by asset digest (2026-12-10)
+
+An AppImage whose filename carries no version — orca ships
+`orca-linux.AppImage` — is identified with `version = None`, so
+`aim upgrade` had nothing to compare and failed with `cannot compare
+versions: local=None upstream=v1.4.304`.
+
+The installed file's SHA-256 is still recorded, and GitHub publishes
+a `digest` (`sha256:<hex>`) per release asset, so the release that
+shipped those bytes can be identified:
+
+- `gh::Asset` carries `digest` from both metadata paths (the `gh`
+  CLI exposes it on 2.103+; the REST API reports it for assets
+  uploaded since GitHub started publishing digests).
+- `gh::find_release_by_digest` walks `/releases?per_page=100`
+  newest-first for at most `DIGEST_SEARCH_PAGES` (10) pages and
+  returns the first release with a matching asset digest.
+  `gh::normalize_digest` accepts only `sha256:<64 hex>` or a bare
+  64-hex digest and rejects everything else, so a `sha512:` digest
+  can never be compared against a recorded SHA-256. When several
+  releases ship byte-identical assets the newest wins, so an install
+  of those bytes reads as up-to-date instead of re-downloading.
+- `upgrade::local_version` picks the comparison basis: a recorded
+  version that parses wins with no network call; otherwise the digest
+  lookup runs and the matched tag is used; a miss leaves the version
+  unknown and the command still reports that it cannot compare (no
+  download).
+
+Upgrading such an install exposed a second bug: the downloaded file
+identifies to the same `id@version` (version-less `orca-linux`), so
+the new key equals the old one and the `AlreadyInstalled` guard fired
+on the record's own key. `install_new_release` now computes
+`in_place = new_key == old_key`: the guard is skipped, the cached
+file is atomically replaced under the unchanged key, and step 12's
+old-artefact/app-dir cleanup is skipped (there is nothing old left —
+the `.desktop`, bin symlink and `AppImage` were already overwritten
+in place). A collision with a *different* install's key is still
+refused.
+
+Tests: digest-parsing and selection cases in `gh.rs` (including a
+wire-shape test for the `/releases` list) and six pipeline cases in
+`upgrade.rs` driven through a `FakeUpstream` (up-to-date by digest,
+recover + in-place, in-place keeps the key, foreign collision still
+refused, unknown version reports, unparseable recorded version falls
+back).
+`find_release_by_digest_against_live_orca` (`--ignored`) round-trips
+the latest orca asset's digest back to its own release.
 
 ### Batch mode: `aim upgrade --all`
 
@@ -786,3 +836,25 @@ Consequences worth remembering:
 - With `gc` gone, nothing sweeps orphans. `aim` no longer creates
   orphan caches itself; leftovers from older versions stay until
   removed by hand.
+
+## Version-less installs upgrade by asset digest (0.4.1, 2026-12-10)
+
+Patch release for `aim upgrade` on `gh:` installs whose AppImage
+filename carries no version — orca ships `orca-linux.AppImage`, so
+its record has `version = None` and the comparison failed with
+`cannot compare versions: local=None upstream=v1.4.304`. The
+mechanism is described in the slice-10 section above; what shipped:
+
+- The installed file's SHA-256 is matched against GitHub's
+  per-asset `digest` to find the release it came from. A recorded
+  version that parses is still used directly, with no network call.
+- An upgrade whose downloaded file identifies to the same
+  `id@version` replaces the cache in place instead of tripping the
+  `AlreadyInstalled` guard on the record's own key.
+- Bounded to the newest 1000 releases; older installs still report
+  `cannot compare versions` (README known limitations).
+
+Verified against the live state: the brew-installed 0.4.0 failed on
+`orca-linux`, the new build reports `already up-to-date (v1.4.304)`
+and `upgrade --all` ends `0 upgraded, 4 up-to-date, 0 ahead, 0
+failed` with `state.toml` untouched. 109 unit + 4 integration green.

@@ -87,7 +87,7 @@ aim upgrade --all       # upgrade every outdated gh: install
 | `aim list [--integrated-only] [--json]` | Tabular view of all installs. |
 | `aim info <id> [--json]` | Detailed view (sha256, size, paths, source, install time, per-app overrides). `--edit` is recognised but not yet wired. |
 | `aim run <id> [-- <args...>]` | `exec()`s the cached AppImage, forwarding `--` to it. |
-| `aim upgrade <id>` | gh: sources only. Fetches the latest release and atomically replaces the cache. |
+| `aim upgrade <id>` | gh: sources only. Fetches the latest release and atomically replaces the cache. An install with no recorded version (a version-less filename such as `orca-linux.AppImage`) is compared by matching the cached file's SHA-256 against GitHub's per-asset digests. |
 | `aim upgrade --all` | Same, for every `gh:` install at once. Local/unknown-source installs are skipped with a count; one failure doesn't stop the rest (exit 1 with a summary if any failed). |
 
 ## On-disk layout
@@ -213,6 +213,10 @@ in [`CONTEXT.md`](CONTEXT.md).
   <https://…>` and `aim upgrade`. Other commands are silent.
 - `aim upgrade` is `gh:`-only. URL installs could be upgraded via
   `ETag` / `If-Modified-Since` in a future slice.
+- Version recovery by asset digest searches the newest 1000 releases.
+  An install whose file predates that window — or predates GitHub
+  publishing asset digests at all — still reports `cannot compare
+  versions` rather than guessing.
 - No file-locking around `state.toml`. Concurrent `aim` processes
   will race; for now the tool is single-user / single-CLI.
 
