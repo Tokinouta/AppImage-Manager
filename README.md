@@ -10,7 +10,7 @@ aim install gh:marktext/marktext   # install from GitHub releases
 aim list                            # see what's installed
 aim run marktext                    # launch via exec()
 aim upgrade marktext                # fetch the latest release
-aim doctor                          # cross-check state vs filesystem
+aim remove marktext                 # uninstall
 ```
 
 ## Why
@@ -59,16 +59,8 @@ aim info marktext
 aim run marktext
 
 # Upgrade (gh: sources only)
-aim check               # see what's outdated
 aim upgrade marktext
 aim upgrade --all       # upgrade every outdated gh: install
-
-# Verify the cache hasn't bit-rotted
-aim verify marktext
-
-# Sweep orphan files
-aim doctor
-aim gc --yes
 ```
 
 ## Commands
@@ -76,8 +68,7 @@ aim gc --yes
 | Command | Notes |
 |---------|-------|
 | `aim install <source>` | `source` is a local path, an `http(s)://` URL, or `gh:owner/repo[@ver]`. `--name <ID>` overrides the derived id. `--no-integrate` skips `.desktop` + bin symlink creation. `--force` overwrites an existing install. |
-| `aim remove <id...>` | Drops the state record, integration artefacts, and the icon. The cached AppImage stays so a future `aim install` is fast — that's what "cache preserved" refers to. `--purge` also deletes the cached AppImage. |
-| `aim reinstall <id>` | Re-install from a surviving cache (after a default `aim remove`). Resolves a bare id against `apps/<id>@*/`. Per-app env / args are NOT preserved (they lived in the deleted state record); the new install starts with fresh defaults. |
+| `aim remove <id...>` | Full uninstall: drops the state record, the `.desktop` file, the bin symlink, the icon, and the cached AppImage. |
 | `aim mime add <id> <type>...` | Add MIME types that this install handles. Re-renders `.desktop`, rebuilds the title index. |
 | `aim mime remove <id> <type>...` | Remove MIME types from this install's `MimeType=` list. |
 | `aim mime list <id>` | Show this install's recorded MIME types. |
@@ -85,12 +76,6 @@ aim gc --yes
 | `aim list [--integrated-only] [--json]` | Tabular view of all installs. |
 | `aim info <id> [--json]` | Detailed view (sha256, size, paths, source, install time, per-app overrides). `--edit` is recognised but not yet wired. |
 | `aim run <id> [-- <args...>]` | `exec()`s the cached AppImage, forwarding `--` to it. |
-| `aim integrate <id>` | Re-renders `.desktop` and bin symlink from current state. Idempotent. |
-| `aim unintegrate <id>` | Drops `.desktop` + bin symlink. Cache + state survive. Idempotent. |
-| `aim gc [--yes] [--dry-run] [--json]` | Sweeps orphan caches, deskops, bin links, icons. Without `--yes`, prompts; in non-TTY refuses. |
-| `aim doctor [--json]` | Read-only diagnostic report. |
-| `aim check [--outdated-only] [--json]` | Compares each record's version against the upstream release (gh: sources only). |
-| `aim verify <id> [--json]` | Re-hashes the cache against the recorded SHA-256. Exit 1 on mismatch. |
 | `aim upgrade <id>` | gh: sources only. Fetches the latest release and atomically replaces the cache. |
 | `aim upgrade --all` | Same, for every `gh:` install at once. Local/unknown-source installs are skipped with a count; one failure doesn't stop the rest (exit 1 with a summary if any failed). |
 
@@ -169,7 +154,7 @@ and (where useful) a `help:` line.
 ## Tests
 
 ```bash
-cargo test          # 81 unit + 4 integration
+cargo test          # 93 unit + 4 integration
 ```
 
 Tests use `Layout::with_home(...)` to keep state isolated in a
@@ -181,27 +166,22 @@ exercise the full install → state → filesystem flow.
 ```
 src/
   cli.rs          # clap parser + per-command dispatch
-  check.rs        # aim check
   desktop.rs      # .desktop file renderer (single source of truth)
-  doctor.rs       # aim doctor (read-only report)
   download.rs     # HTTP downloader with progress bar
   error.rs        # Error enum + miette diagnostics
-  gc.rs           # aim gc (with --yes / --dry-run / non-TTY safety)
   gh.rs           # gh:owner/repo resolution (gh CLI + REST)
   hash.rs         # shared streaming SHA-256
-  health.rs       # filesystem-vs-state scanner shared by gc + doctor
   icon.rs         # AppImage icon extraction
   identity.rs     # Type-2 AppImage identification (AppImage.yml)
   install.rs      # aim install (the local-path / URL / gh pipeline)
-  integrate.rs    # aim integrate / unintegrate
+  mime.rs         # aim mime add / remove / list / default
   paths.rs        # Layout (resolve + with_home)
-  remove.rs       # aim remove [--purge]
+  remove.rs       # aim remove
   run.rs          # aim run (exec-replace)
   show.rs         # aim list / info
   staging.rs      # atomic file ops (tempfile, persist, symlink)
   state.rs        # state.toml model + load/save
-  upgrade.rs      # aim upgrade
-  verify.rs       # aim verify
+  upgrade.rs      # aim upgrade (incl. version comparison)
 ```
 
 Per-feature commits live on `main`; the design rationale for each
@@ -213,16 +193,13 @@ in [`CONTEXT.md`](CONTEXT.md).
 - `aim info --edit` is recognised by clap but not yet wired; the
   intended behaviour is to launch `$EDITOR` against the relevant
   state slice.
-- `--json` is wired on `list`, `info`, `gc`, `doctor`, `check`,
-  `verify`; not yet on `install`, `remove`, `run`, `integrate`,
-  `unintegrate`, `upgrade`.
+- `--json` is wired on `list` and `info`; not yet on `install`,
+  `remove`, `run`, `upgrade`, `mime`.
+- An install made with `--no-integrate` has no `.desktop` file or
+  bin symlink, and there is no command to add them later; it can
+  still be launched with `aim run`, or removed and reinstalled.
 - The download progress bar only fires from `aim install
   <https://…>` and `aim upgrade`. Other commands are silent.
-- `aim gc` does not yet scan `~/.local/share/aim/downloads/` for
-  orphaned `.partial` files left behind by crashed installs.
-- Bit-rot detection (file-content sha256 ≠ recorded sha256) is in
-  `aim verify` only, not in `aim doctor`. Future polish could
-  fold it in.
 - `aim upgrade` is `gh:`-only. URL installs could be upgraded via
   `ETag` / `If-Modified-Since` in a future slice.
 - No file-locking around `state.toml`. Concurrent `aim` processes

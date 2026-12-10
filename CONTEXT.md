@@ -758,3 +758,31 @@ opened (not for the start screen).
 Tests: existing Exec-line assertions updated to the new
 format; no new tests added (the format check already locks
 the new format in). 115 unit + 4 integration green.
+
+## Trim to a minimal command set (0.4.0, 2026-12-10)
+
+The command surface was cut to the operations that get used
+regularly. Removed: `check`, `verify`, `doctor`, `gc`,
+`integrate`, `unintegrate`, `reinstall`, along with their modules
+(`check.rs`, `verify.rs`, `doctor.rs`, `gc.rs`, `health.rs`,
+`integrate.rs`, `reinstall.rs`). What remains: `install`, `list`,
+`info`, `remove`, `run`, `upgrade`, `mime`.
+
+Consequences worth remembering:
+
+- `aim remove` now always deletes the cached AppImage. The
+  "cache preserved" default and `--purge` existed only so
+  `reinstall` could recover from them; with `reinstall` gone they
+  would just leave orphans behind.
+- `upgrade` still needs version comparison, so `parse_version`
+  and `compare` moved from `check.rs` into `upgrade.rs` with
+  their tests. `upgrade --all` is now the only way to see
+  up-to-date / ahead status without changing anything.
+- `integrate.rs` was only reachable from the two CLI subcommands;
+  `install` and `upgrade` write `.desktop` + bin symlink inline,
+  so nothing else had to change.
+- `install --no-integrate` is now one-way: there is no command
+  to integrate such an install later.
+- With `gc` gone, nothing sweeps orphans. `aim` no longer creates
+  orphan caches itself; leftovers from older versions stay until
+  removed by hand.

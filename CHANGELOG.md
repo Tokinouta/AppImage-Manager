@@ -4,6 +4,34 @@ All notable changes to `aim` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and the project adheres
 to [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] — 2026-12-10
+
+### Removed
+
+- **`aim check`, `aim verify`, `aim doctor`, `aim gc`, `aim
+  integrate`, `aim unintegrate`, `aim reinstall`.** These were
+  commands that would realistically be run a handful of times.
+  `aim upgrade --all` already reports per-app status
+  (`already up-to-date`, `ahead`, failed), so nothing is lost for
+  the update flow. The modules behind them (`check`, `verify`,
+  `doctor`, `gc`, `health`, `integrate`, `reinstall`) are gone;
+  `install` and `upgrade` render `.desktop` files and bin symlinks
+  themselves and are unaffected.
+- **`aim remove --purge`.** See below.
+
+### Changed
+
+- **`aim remove` is now a full uninstall.** It always deletes the
+  cached AppImage and its `apps/<id@version>/` directory along
+  with the state record, `.desktop` file, bin symlink and icon.
+  Previously the cache was kept unless `--purge` was passed, which
+  only existed so `aim reinstall` could recover from it.
+- Internal: version parsing and comparison moved from
+  `check` into `upgrade`.
+
+The remaining commands are `install`, `list`, `info`, `remove`,
+`run`, `upgrade`, and `mime`.
+
 ## [0.3.0] — 2026-11-25
 
 ### Added

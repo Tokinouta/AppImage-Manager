@@ -1,8 +1,8 @@
 [package]
 name = "aim"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-description = "AppImage manager: install, remove, integrate, update, gc"
+description = "AppImage manager: install, list, run, upgrade, remove"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Tokinouta/AppImage-Manager"
 homepage = "https://github.com/Tokinouta/AppImage-Manager"
