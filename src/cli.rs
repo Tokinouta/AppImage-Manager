@@ -78,10 +78,6 @@ pub struct RemoveArgs {
     /// `id@version` of each install. Pass multiple to remove in one go.
     #[arg(required = true)]
     pub targets: Vec<String>,
-
-    /// Also delete the cached AppImage (default: keep for traceability).
-    #[arg(long)]
-    pub purge: bool,
 }
 
 #[derive(Debug, Args)]
@@ -174,7 +170,7 @@ pub fn run(cli: Cli) -> Result<()> {
     let layout = Layout::resolve();
     match cli.cmd {
         Cmd::Install(args) => cmd_install(args, &layout),
-        Cmd::Remove(args) => remove::run(&args.targets, args.purge, &layout),
+        Cmd::Remove(args) => remove::run(&args.targets, &layout),
         Cmd::List(args) => show::list(
             ListOpts {
                 integrated_only: args.integrated_only,
