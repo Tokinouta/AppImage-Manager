@@ -5,7 +5,6 @@ use std::cmp::Ordering;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::check;
 use crate::desktop;
 use crate::download;
 use crate::error::{Error, Result};
@@ -16,6 +15,58 @@ use crate::identity;
 use crate::paths::{Layout, ensure_dir};
 use crate::staging;
 use crate::state::{AppRecord, Source, State};
+
+/// Parse a version string into a list of numeric components. Tolerant
+/// of `v`-prefixes, `release-` prefixes, and a final non-numeric
+/// pre-release segment.
+#[must_use]
+pub fn parse_version(s: &str) -> Option<Vec<u32>> {
+    let s = s.trim().trim_start_matches('v').trim_start_matches("release-");
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in s.split(|c: char| c == '.' || c == '-' || c == '+') {
+        if part.is_empty() {
+            continue;
+        }
+        // Extract the leading numeric prefix; the rest of the
+        // segment is treated as a pre-release / build tag we ignore.
+        let numeric_end = part.find(|c: char| !c.is_ascii_digit()).unwrap_or(part.len());
+        let numeric = &part[..numeric_end];
+        if numeric.is_empty() {
+            // Non-numeric segment like "beta" or "rc": stop parsing
+            // (the prior zero-or-more components are still valid).
+            break;
+        }
+        match numeric.parse::<u32>() {
+            Ok(n) => out.push(n),
+            Err(_) => break,
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Lexicographic compare on numeric version components, with the
+/// shorter list considered equal if its trailing components are
+/// all zero (semver rule: `1.0 == 1.0.0`).
+pub fn compare(a: &[u32], b: &[u32]) -> Ordering {
+    for (x, y) in a.iter().zip(b.iter()) {
+        match x.cmp(y) {
+            Ordering::Equal => continue,
+            non_eq => return non_eq,
+        }
+    }
+    // All zipped components are equal; the rest of the longer
+    // list must be all-zero for the versions to be equal.
+    let rest: &[u32] = if a.len() > b.len() { &a[b.len()..] } else { &b[a.len()..] };
+    for x in rest {
+        if *x != 0 {
+            return if a.len() > b.len() { Ordering::Greater } else { Ordering::Less };
+        }
+    }
+    Ordering::Equal
+}
 
 /// What happened when upgrading one install.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,10 +224,10 @@ fn upgrade_one(
     let (upstream_tag, asset) = gh::resolve_release(&gh_ref)?;
 
     // 3. Compare versions. Bail early for up-to-date / ahead.
-    let local_v = check::parse_version(old_record.version.as_deref().unwrap_or(""));
-    let upstream_v = check::parse_version(&upstream_tag);
+    let local_v = parse_version(old_record.version.as_deref().unwrap_or(""));
+    let upstream_v = parse_version(&upstream_tag);
     match (local_v, upstream_v) {
-        (Some(l), Some(u)) => match check::compare(&l, &u) {
+        (Some(l), Some(u)) => match compare(&l, &u) {
             Ordering::Equal => return Ok(Outcome::UpToDate { tag: upstream_tag }),
             Ordering::Greater => {
                 return Ok(Outcome::Ahead {
@@ -435,5 +486,53 @@ mod tests {
         // state; the batch is a no-op.
         assert!(run_all(&layout).is_ok());
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn parse_basic_versions() {
+        assert_eq!(parse_version("1.2.3"), Some(vec![1, 2, 3]));
+        assert_eq!(parse_version("v1.2.3"), Some(vec![1, 2, 3]));
+        assert_eq!(parse_version("0.22.0"), Some(vec![0, 22, 0]));
+    }
+
+    #[test]
+    fn parse_handles_release_prefix() {
+        assert_eq!(parse_version("release-1.2.3"), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn parse_stops_at_pre_release() {
+        assert_eq!(parse_version("1.0.0-beta.1"), Some(vec![1, 0, 0]));
+        assert_eq!(parse_version("2.0.0rc1"), Some(vec![2, 0, 0]));
+    }
+
+    #[test]
+    fn parse_short_versions() {
+        assert_eq!(parse_version("1.0"), Some(vec![1, 0]));
+        assert_eq!(parse_version("1"), Some(vec![1]));
+    }
+
+    #[test]
+    fn parse_invalid() {
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("latest"), None);
+        assert_eq!(parse_version("v"), None);
+    }
+
+    #[test]
+    fn compare_equal_with_diff_lengths() {
+        assert_eq!(compare(&[1, 0, 0], &[1, 0]), Ordering::Equal);
+        assert_eq!(compare(&[1, 0], &[1, 0, 0]), Ordering::Equal);
+    }
+
+    #[test]
+    fn compare_less() {
+        assert_eq!(compare(&[0, 22, 0], &[0, 22, 1]), Ordering::Less);
+        assert_eq!(compare(&[1, 0, 0], &[1, 0, 1]), Ordering::Less);
+    }
+
+    #[test]
+    fn compare_greater() {
+        assert_eq!(compare(&[1, 1, 0], &[1, 0, 5]), Ordering::Greater);
     }
 }

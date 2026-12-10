@@ -10,22 +10,16 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand};
 
 use crate::error::Result;
-use crate::check;
-use crate::doctor;
 use crate::download;
-use crate::gc;
 use crate::gh;
 use crate::install::{self, InstallRequest};
-use crate::integrate;
 use crate::mime;
 use crate::paths::Layout;
-use crate::reinstall;
 use crate::remove;
 use crate::run;
 use crate::show::{self, InfoOpts, ListOpts};
 use crate::state::Source;
 use crate::upgrade;
-use crate::verify;
 
 #[derive(Debug, Parser)]
 #[command(name = "aim", about = "AppImage manager", version)]
@@ -54,23 +48,8 @@ pub enum Cmd {
     Info(InfoArgs),
     /// Run an installed AppImage, optionally passing through args.
     Run(RunArgs),
-    /// Create `.desktop` + bin symlink for an already-installed AppImage.
-    Integrate(ManageArgs),
-    /// Remove `.desktop` + bin symlink (leaves cache + state intact).
-    Unintegrate(ManageArgs),
-    /// Garbage-collect orphaned install state.
-    Gc(GcArgs),
-    /// List installed AppImages with upstream-update availability.
-    Check(CheckArgs),
-    /// Read-only diagnostics: scan for filesystem inconsistencies.
-    Doctor(DoctorArgs),
-    /// Re-hash and verify a cached AppImage against its recorded hash.
-    Verify(VerifyArgs),
     /// Replace an installed AppImage with a newer release.
     Upgrade(UpgradeArgs),
-    /// Re-install an AppImage from its surviving cache (after a default
-    /// `aim remove`).
-    Reinstall(ReinstallArgs),
     /// Manage MIME-type associations for an installed AppImage.
     Mime(MimeArgs),
 }
@@ -117,39 +96,6 @@ pub struct ListArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct GcArgs {
-    /// Skip the interactive confirmation prompt.
-    #[arg(short, long)]
-    pub yes: bool,
-
-    /// Report what would be deleted but touch nothing.
-    #[arg(long)]
-    pub dry_run: bool,
-
-    /// Emit JSON listing each removable item.
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct DoctorArgs {
-    /// Emit JSON listing each issue.
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct CheckArgs {
-    /// Only show records that have an upstream upgrade available.
-    #[arg(long)]
-    pub outdated_only: bool,
-
-    /// Emit JSON.
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
 pub struct InfoArgs {
     /// The `id@version` to describe.
     #[arg(required = true)]
@@ -176,24 +122,6 @@ pub struct RunArgs {
 }
 
 #[derive(Debug, Args)]
-pub struct ManageArgs {
-    /// The `id@version` to (un)integrate.
-    #[arg(required = true)]
-    pub target: String,
-}
-
-#[derive(Debug, Args)]
-pub struct VerifyArgs {
-    /// The `id@version` to verify.
-    #[arg(required = true)]
-    pub target: String,
-
-    /// Emit JSON.
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
 pub struct UpgradeArgs {
     /// The `id` (or `id@version`) to upgrade.
     #[arg(required_unless_present = "all")]
@@ -203,17 +131,6 @@ pub struct UpgradeArgs {
     /// upstream release.
     #[arg(long, conflicts_with = "target")]
     pub all: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct ReinstallArgs {
-    /// The `id` (or `id@version`) whose cache to reinstall from.
-    #[arg(required = true)]
-    pub target: String,
-
-    /// Skip rendering the `.desktop` and bin symlink.
-    #[arg(long)]
-    pub no_integrate: bool,
 }
 
 #[derive(Debug, Args)]
@@ -271,43 +188,6 @@ pub fn run(cli: Cli) -> Result<()> {
             &layout,
         ),
         Cmd::Run(args) => run::exec_replace(&args.target, &args.app_args, &layout),
-        Cmd::Integrate(args) => {
-            integrate::integrate(&args.target, &layout)?;
-            println!("integrated {}", args.target);
-            Ok(())
-        }
-        Cmd::Unintegrate(args) => {
-            integrate::unintegrate(&args.target, &layout)?;
-            println!("unintegrated {}", args.target);
-            Ok(())
-        }
-        Cmd::Gc(args) => {
-            gc::run(
-                gc::GcOpts {
-                    yes: args.yes,
-                    dry_run: args.dry_run,
-                    json: args.json,
-                },
-                &layout,
-            )?;
-            Ok(())
-        }
-        Cmd::Check(args) => check::run(
-            check::CheckOpts {
-                outdated_only: args.outdated_only,
-                json: args.json,
-            },
-            &layout,
-        ),
-        Cmd::Doctor(args) => doctor::run(
-            doctor::DoctorOpts { json: args.json },
-            &layout,
-        ),
-        Cmd::Verify(args) => verify::run(
-            &args.target,
-            verify::VerifyOpts { json: args.json },
-            &layout,
-        ),
         Cmd::Upgrade(args) => {
             if args.all {
                 upgrade::run_all(&layout)
@@ -319,11 +199,6 @@ pub fn run(cli: Cli) -> Result<()> {
                 )
             }
         }
-        Cmd::Reinstall(args) => reinstall::run(
-            &args.target,
-            reinstall::ReinstallOpts { no_integrate: args.no_integrate },
-            &layout,
-        ),
         Cmd::Mime(args) => match args.action {
             MimeAction::Add { target, mime_types } => mime::add(&target, &mime_types, &layout),
             MimeAction::Remove { target, mime_types } => mime::remove(&target, &mime_types, &layout),
