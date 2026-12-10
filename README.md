@@ -29,8 +29,8 @@ Prebuilt `x86_64` and `aarch64` Linux binaries are attached to each
 each with a `.sha256` checksum file:
 
 ```bash
-chmod +x aim-v0.4.0-x86_64-unknown-linux-gnu
-./aim-v0.4.0-x86_64-unknown-linux-gnu --help
+chmod +x aim-v0.4.1-x86_64-unknown-linux-gnu
+./aim-v0.4.1-x86_64-unknown-linux-gnu --help
 ```
 
 Or build from source:
